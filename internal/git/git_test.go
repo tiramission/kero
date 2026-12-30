@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -326,7 +327,7 @@ func TestRevertKeepsTheRestOfTheMode(t *testing.T) {
 	if err := os.Chmod(full, 0o774); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Revert(context.Background(), "HEAD", "a.txt", Hash([]byte("one\n")), "one\n"); err != nil {
+	if err := r.Revert(context.Background(), "HEAD", "a.txt", "", Hash([]byte("one\n")), "one\n"); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(full)
@@ -349,7 +350,7 @@ func TestRevertRestoresADeletedFile(t *testing.T) {
 	}
 	// The hash the diff shows of a file that is not there: the empty
 	// content's.
-	if err := r.Revert(context.Background(), "HEAD", "a.txt", Hash(nil), "one\n"); err != nil {
+	if err := r.Revert(context.Background(), "HEAD", "a.txt", "", Hash(nil), "one\n"); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(full)
@@ -370,7 +371,7 @@ func TestRevertRestoresADeletedFile(t *testing.T) {
 	if err := os.Remove(full); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Revert(context.Background(), "HEAD", "a.txt", Hash([]byte("other\n")), "one\n"); err != ErrChanged {
+	if err := r.Revert(context.Background(), "HEAD", "a.txt", "", Hash([]byte("other\n")), "one\n"); err != ErrChanged {
 		t.Errorf("a file that went another way: %v", err)
 	}
 }
@@ -379,7 +380,7 @@ func TestRevertRestoresADeletedFile(t *testing.T) {
 func TestRevertRemovesAFileNotInTheRev(t *testing.T) {
 	r := repo(t, map[string]string{"a.txt": "one\n"})
 	write(t, filepath.Join(r.Root, "new.txt"), "new\n")
-	if err := r.Revert(context.Background(), "HEAD", "new.txt", Hash([]byte("new\n")), ""); err != nil {
+	if err := r.Revert(context.Background(), "HEAD", "new.txt", "", Hash([]byte("new\n")), ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(r.Root, "new.txt")); !os.IsNotExist(err) {
@@ -387,8 +388,52 @@ func TestRevertRemovesAFileNotInTheRev(t *testing.T) {
 	}
 	// One changed meanwhile is asked about, as a write is.
 	write(t, filepath.Join(r.Root, "new.txt"), "other\n")
-	if err := r.Revert(context.Background(), "HEAD", "new.txt", Hash([]byte("new\n")), ""); err != ErrChanged {
+	if err := r.Revert(context.Background(), "HEAD", "new.txt", "", Hash([]byte("new\n")), ""); err != ErrChanged {
 		t.Errorf("a file that went another way: %v", err)
+	}
+}
+
+// Reverting a hunk of a renamed file keeps its current name and other edits.
+func TestRevertHunkOfRenamedFile(t *testing.T) {
+	r := repo(t, map[string]string{"a.txt": "one\n"})
+	if err := os.Rename(filepath.Join(r.Root, "a.txt"), filepath.Join(r.Root, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// The rev has no file at that name: nothing is written, and nothing
+	// is taken away.
+	if err := r.Revert(context.Background(), "HEAD", "b.txt", "c.txt", Hash([]byte("one\n")), "one\n"); err == nil {
+		t.Error("reverted a rename the rev does not have")
+	}
+	if _, err := os.Stat(filepath.Join(r.Root, "b.txt")); err != nil {
+		t.Errorf("the file the rev does not have is taken away: %v", err)
+	}
+	// The result of reverting one hunk can still contain another edit.
+	if err := r.Revert(context.Background(), "HEAD", "b.txt", "a.txt", Hash([]byte("one\n")), "one\nother edit\n"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(r.Root, "b.txt"))
+	if err != nil || string(b) != "one\nother edit\n" {
+		t.Fatalf("current file: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Root, "a.txt")); !os.IsNotExist(err) {
+		t.Errorf("old name unexpectedly restored: %v", err)
+	}
+	// One changed meanwhile is asked about, as a write is.
+	write(t, filepath.Join(r.Root, "b.txt"), "other\n")
+	if err := r.Revert(context.Background(), "HEAD", "b.txt", "a.txt", Hash([]byte("one\n")), "one\n"); err != ErrChanged {
+		t.Errorf("a file that went another way: %v", err)
+	}
+	// The rev has a file under both names: it is not a rename, and the
+	// file is put back under the name it has now.
+	r2 := repo(t, map[string]string{"a.txt": "one\n", "b.txt": "two\n"})
+	if err := r2.Revert(context.Background(), "HEAD", "b.txt", "a.txt", Hash([]byte("two\n")), "one\n"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r2.Root, "b.txt")); err != nil || string(b) != "one\n" {
+		t.Errorf("reverted to %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(r2.Root, "a.txt")); err != nil || string(b) != "one\n" {
+		t.Errorf("the other file is written: %q, %v", b, err)
 	}
 }
 
@@ -444,5 +489,71 @@ func TestNoWorktree(t *testing.T) {
 	}
 	if NoWorktree(nil) {
 		t.Error("no error was taken for no worktree")
+	}
+}
+
+func TestOpenKeepsATrailingSpaceInTheRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows paths do not end in a space")
+	}
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "repo ")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "init", "-q")
+	write(t, filepath.Join(dir, "a.txt"), "a\n")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-q", "-m", "first")
+
+	got, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Root != dir || got.Main() != dir {
+		t.Fatalf("Open = %+v, want root %q", got, dir)
+	}
+}
+
+// Open resolves the repository's common git directory when dir reaches a
+// worktree through a symbolic link: git's --git-common-dir is relative to its
+// physical working directory, not the symlinked path passed to Open, so
+// joining it onto dir collapses ".." against the wrong components.
+func TestOpenThroughSymlink(t *testing.T) {
+	ctx := context.Background()
+	r := repo(t, map[string]string{"sub/dir/a.txt": "a\n"})
+	linkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"subdir", filepath.Join(r.Root, "sub", "dir")},
+		{"root", r.Root},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := filepath.Join(linkDir, tc.name)
+			if err := os.Symlink(tc.target, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			got, err := Open(ctx, link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Root != r.Root || got.GitDir != r.GitDir || got.Common != r.Common {
+				t.Errorf("Open(%q) = %+v, want %+v", link, got, r)
+			}
+			if got.Main() != r.Root {
+				t.Errorf("Main() = %q, want %q", got.Main(), r.Root)
+			}
+			if !got.HasBranch("main") {
+				t.Errorf("HasBranch(main) = false, want true")
+			}
+			if def := got.DefaultBranch(); def != "main" {
+				t.Errorf("DefaultBranch() = %q, want %q", def, "main")
+			}
+		})
 	}
 }

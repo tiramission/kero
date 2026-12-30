@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ErrNoGit: git isn't installed, or on macOS only as the stub that asks to
@@ -59,6 +60,10 @@ func runInput(ctx context.Context, dir string, env []string, stdin []byte, args 
 		return nil, ErrNoGit
 	}
 	cmd := exec.CommandContext(ctx, git, append([]string{"--no-optional-locks", "-c", "core.quotepath=false", "-c", "color.ui=false"}, args...)...)
+	// The context kills git. A child it left holding the output, as a
+	// core.fsmonitor hook, would otherwise keep the caller until that
+	// child exits. The wait is bounded, as the other command runners are.
+	cmd.WaitDelay = time.Second
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	cmd.Env = append(cmd.Env, env...)
@@ -101,11 +106,21 @@ func Open(ctx context.Context, dir string) (Repo, error) {
 	if len(lines) != 3 {
 		return Repo{}, errors.New("git rev-parse: not a worktree")
 	}
-	// --git-common-dir is relative to dir, unless absolute.
+	// A relative answer is relative to the directory git really ran in,
+	// which behind a symlink is the target's physical path, not dir:
+	// joining onto dir would collapse ".." against the symlink's own
+	// components. Join onto the resolved dir instead, falling back to dir
+	// when it cannot be resolved.
+	real := dir
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		real = r
+	}
 	path := func(p string) string {
-		p = filepath.FromSlash(strings.TrimSpace(p))
+		p = filepath.FromSlash(strings.TrimSuffix(p, "\r\n"))
+		p = filepath.FromSlash(strings.TrimSuffix(p, "\n"))
+		p = filepath.FromSlash(strings.TrimSuffix(p, "\r"))
 		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, p)
+			p = filepath.Join(real, p)
 		}
 		return filepath.Clean(p)
 	}

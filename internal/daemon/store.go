@@ -88,18 +88,7 @@ func (d *Daemon) saveState() {
 	d.mu.Lock()
 	st := savedState{Version: 2, Projects: d.projects, Saved: time.Now().UnixMilli()}
 	for _, s := range d.sessions {
-		ss := savedSession{ID: s.id, Project: s.project, Name: s.name, AgentNamed: s.agentNamed, Created: s.created, Layout: s.layout, Focus: s.focus, Zoomed: s.zoomed, Worktree: s.worktree}
-		for _, p := range s.panes {
-			p.mu.Lock()
-			sp := savedPane{ID: p.info.ID, Dir: p.info.Dir, Command: p.info.Command, URL: p.info.URL,
-				Agent: p.info.AgentSession, Turn: p.info.Turn, Created: p.info.Created, Cols: p.info.Cols, Rows: p.info.Rows}
-			if p.info.Browser() {
-				sp.Title = p.info.Title
-			}
-			ss.Panes = append(ss.Panes, sp)
-			p.mu.Unlock()
-		}
-		st.Sessions = append(st.Sessions, ss)
+		st.Sessions = append(st.Sessions, s.saved())
 	}
 	st.Sessions = append(st.Sessions, d.unrestored...)
 	data, err := json.MarshalIndent(st, "", "  ")
@@ -114,6 +103,29 @@ func (d *Daemon) saveState() {
 		// them is said, not swallowed.
 		d.log.Printf("writing the state: %v", err)
 	}
+}
+
+// saved returns the session's on-disk form: its live panes and any
+// panes that did not come back this start. d.mu is held.
+func (s *session) saved() savedSession {
+	ss := savedSession{
+		ID: s.id, Project: s.project, Name: s.name, AgentNamed: s.agentNamed,
+		Created: s.created, Layout: s.layout, Focus: s.focus, Zoomed: s.zoomed, Worktree: s.worktree,
+	}
+	for _, p := range s.panes {
+		p.mu.Lock()
+		sp := savedPane{ID: p.info.ID, Dir: p.info.Dir, Command: p.info.Command, URL: p.info.URL,
+			Agent: p.info.AgentSession, Turn: p.info.Turn, Created: p.info.Created, Cols: p.info.Cols, Rows: p.info.Rows}
+		if p.info.Browser() {
+			sp.Title = p.info.Title
+		}
+		ss.Panes = append(ss.Panes, sp)
+		p.mu.Unlock()
+	}
+	// A pane that did not come back this start is still the
+	// session's: saved again so the next daemon can try it.
+	ss.Panes = append(ss.Panes, s.lost...)
+	return ss
 }
 
 // saveHistories writes the panes' histories that changed, or all.
@@ -138,6 +150,18 @@ func (d *Daemon) saveHistories(force bool) {
 }
 
 func writeAtomic(path string, data []byte) error {
+	// A file that is there but cannot be read is not written over: the
+	// rename needs only the folder's permission, and the file it
+	// replaces is the only copy of what the user had — the state they
+	// could have taken back with a chmod is gone for good instead. One
+	// that is not there is no news.
+	if f, err := os.Open(path); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		f.Close()
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -188,12 +212,15 @@ func (d *Daemon) restore() {
 	}
 	d.projects = st.Projects
 	when := time.UnixMilli(st.Saved).Format("Mon Jan 2 15:04")
+	sessions, panes := 0, 0
 	for _, ss := range st.Sessions {
 		s := &session{id: ss.ID, project: ss.Project, name: ss.Name, agentNamed: ss.AgentNamed, created: ss.Created, restored: true, focus: ss.Focus, worktree: ss.Worktree}
 		for _, sp := range ss.Panes {
 			if p := d.restorePane(s.id, sp, when, set.ResumeAgents); p != nil {
 				s.panes = append(s.panes, p)
 				d.panes[p.info.ID] = p
+			} else {
+				s.lost = append(s.lost, sp)
 			}
 		}
 		if len(s.panes) == 0 {
@@ -220,8 +247,13 @@ func (d *Daemon) restore() {
 			s.zoomed = ss.Zoomed
 		}
 		d.sessions = append(d.sessions, s)
+		sessions++
+		panes += len(s.panes)
 		d.log.Printf("session %s restored, %d panes", s.id, len(s.panes))
 	}
+	// The one line a restart after a crash is found by: what the
+	// predecessor left and what came back with it.
+	d.log.Printf("picked up after a previous kerod (state saved %s): %d sessions, %d panes restored", when, sessions, panes)
 }
 
 // restorePane starts a pane of the last daemon again, under its

@@ -106,6 +106,24 @@ func TestQuotedValueRoundTrip(t *testing.T) {
 	}
 }
 
+func TestValueWithItsOwnQuotesSurvivesSave(t *testing.T) {
+	for _, value := range []string{`"quoted"`, `""`} {
+		t.Run(value, func(t *testing.T) {
+			s := Default()
+			s.FontFamily = value
+			file := ""
+			for i := 0; i < 3; i++ {
+				file = format(s, file)
+				back, problems := parse(file)
+				if len(problems) != 0 || back.FontFamily != value {
+					t.Fatalf("save %d read %q, problems %q; want %q", i+1, back.FontFamily, problems, value)
+				}
+				s = back
+			}
+		})
+	}
+}
+
 func TestKeybinds(t *testing.T) {
 	s, probs := parse("keybind = cmd+shift+x=pane.split.right\nkeybind = cmd+d=unbind\nkeybind = cmd+==text.bigger\nkeybind = ctrl+q=nope\n")
 	if s.Shortcuts["pane.split.right"] != "CmdOrCtrl+Shift+X" {
@@ -307,6 +325,81 @@ func TestMigratesSettingsJSON(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "settings.json")); err == nil {
 		t.Error("settings.json stayed")
+	}
+}
+
+// A legacy settings file that reads but cannot be migrated is not one
+// whose settings are the defaults: say the write failure and leave the
+// legacy file for the next start.
+func TestLegacySettingsMigrationWriteFailureIsSaid(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions are Unix's")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a directory with no write permission")
+	}
+	dir := t.TempDir()
+	t.Setenv("KERO_HOME", dir)
+	cfgDir := filepath.Join(dir, "config")
+	if err := os.Mkdir(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(cfgDir, "config")
+	t.Setenv("KERO_CONFIG", cfg)
+	legacy := filepath.Join(dir, "settings.json")
+	old := []byte(`{"shell":"/usr/bin/fish","fontSize":16}`)
+	if err := os.WriteFile(legacy, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(cfgDir, 0o700) })
+	mu.Lock()
+	cache, cacheProblems, problems = nil, nil, nil
+	mu.Unlock()
+
+	got := Load()
+	if got.Shell != "/usr/bin/fish" || got.FontSize != 16 {
+		t.Errorf("settings fell back to defaults: %+v", got)
+	}
+	if ps := Problems(); len(ps) != 1 || !strings.Contains(ps[0], "could not be migrated") {
+		t.Fatalf("the migration failure was not said: %q", ps)
+	}
+	if b, err := os.ReadFile(legacy); err != nil || string(b) != string(old) {
+		t.Errorf("legacy settings were lost: %q, %v", b, err)
+	}
+}
+
+// A legacy settings file with one value of the wrong type is not one that
+// says nothing. The shell and the hosts it does hold stay unmigrated, the
+// file stays, and the failure is said.
+func TestLegacySettingsThatCannotBeReadAreSaid(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KERO_HOME", dir)
+	t.Setenv("KERO_CONFIG", filepath.Join(dir, "config"))
+	legacy := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(legacy, []byte(`{"shell":"/usr/bin/fish","fontSize":"big"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	cache, cacheProblems, problems = nil, nil, nil
+	mu.Unlock()
+	if s := Load(); s.Shell != "" {
+		t.Fatalf("settings that could not be read set the shell to %q", s.Shell)
+	}
+	if got := Problems(); len(got) != 1 || !strings.Contains(got[0], "could not be read") {
+		t.Fatalf("problems: %q", got)
+	}
+	if _, err := os.Stat(Path()); !os.IsNotExist(err) {
+		t.Fatalf("a configuration was written from settings that could not be read: %v", err)
+	}
+	if b, err := os.ReadFile(legacy); err != nil || !strings.Contains(string(b), "/usr/bin/fish") {
+		t.Fatalf("the legacy settings did not stay: %q, %v", b, err)
+	}
+	Load()
+	if got := Problems(); len(got) != 1 {
+		t.Fatalf("a later read forgot the failure: %q", got)
 	}
 }
 
@@ -555,6 +648,22 @@ func TestEnvKeepsTheGoodValues(t *testing.T) {
 	}
 }
 
+func TestDisabledEnvRoundTrip(t *testing.T) {
+	s, problems := parse("env = API=active\nenv-disabled = API=other\nenv-disabled = BAD\nenv-disabled = X=1\n")
+	if len(problems) != 1 || !reflect.DeepEqual(s.Env, []string{"API=active"}) || !reflect.DeepEqual(s.DisabledEnv, []string{"API=other", "X=1"}) {
+		t.Fatalf("env %q, disabled %q, problems %q", s.Env, s.DisabledEnv, problems)
+	}
+	back, problems := parse(format(s, ""))
+	if len(problems) != 0 || !reflect.DeepEqual(back.Env, s.Env) || !reflect.DeepEqual(back.DisabledEnv, s.DisabledEnv) {
+		t.Fatalf("round trip: env %q, disabled %q, problems %q", back.Env, back.DisabledEnv, problems)
+	}
+	copy := clone(s)
+	copy.DisabledEnv[0] = "API=changed"
+	if s.DisabledEnv[0] != "API=other" {
+		t.Fatal("cloning settings shares disabled environment entries")
+	}
+}
+
 // new-session-directory takes a folder besides its choices, and writes it
 // back as it was given.
 func TestNewSessionDirectoryFolder(t *testing.T) {
@@ -782,5 +891,80 @@ func TestUnreadableConfigKeepsTheLastSettings(t *testing.T) {
 	}
 	if s.FontSize != 21 {
 		t.Errorf("the settings as they were last read: %v, want 21", s.FontSize)
+	}
+}
+
+// A configuration that could not be read is said while it cannot be;
+// when it can be read again the trouble is over, though the file did not
+// change under it — the cache hit takes the problems of the read it
+// holds, not the ones the failed look left.
+func TestUnreadableConfigProblemGoesWhenAccessReturns(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root enters a directory with no search permission")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows enters a directory with no search permission")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, []byte("font-size = 14\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KERO_HOME", dir)
+	t.Setenv("KERO_CONFIG", path)
+	mu.Lock()
+	cache, cacheProblems, problems = nil, nil, nil
+	mu.Unlock()
+	Load()
+	if got := Problems(); len(got) != 0 {
+		t.Fatalf("a configuration that reads says %v", got)
+	}
+	// The folder cannot be entered, so the look at the file fails for a
+	// reason that is not "there is none".
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	Load()
+	if got := Problems(); len(got) == 0 {
+		t.Fatal("a configuration that could not be read is said")
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	Load()
+	if got := Problems(); len(got) != 0 {
+		t.Errorf("the configuration reads again, and still says %v", got)
+	}
+}
+
+// A value with a line break in it cannot be written: the file is read a
+// line at a time, so it would be two lines, and the second one would set
+// a setting of its own — the font size, say, where the user asked for an
+// environment variable.
+func TestSaveRefusesAValueWithALineBreak(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	t.Setenv("KERO_HOME", dir)
+	t.Setenv("KERO_CONFIG", path)
+	mu.Lock()
+	cache, cacheProblems, problems = nil, nil, nil
+	mu.Unlock()
+
+	s := Default()
+	s.Env = []string{"A=1\nfont-size = 20"}
+	if err := Save(s); err == nil {
+		t.Fatal("a value with a line break in it was saved")
+	}
+	if b, _ := os.ReadFile(path); len(b) != 0 {
+		t.Errorf("the configuration was written anyway:\n%s", b)
+	}
+	// The setting the second line would have set is not set.
+	back := Load()
+	if back.FontSize != s.FontSize {
+		t.Errorf("the font size = %v, want %v", back.FontSize, s.FontSize)
+	}
+	if len(back.Env) != 0 {
+		t.Errorf("the environment = %q, want none", back.Env)
 	}
 }
