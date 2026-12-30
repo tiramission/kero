@@ -2,6 +2,42 @@
 
 Fork releases of Kero. Upstream's changelog stays in `CHANGELOG.md`.
 
+## 2026.12.1
+
+This release brings in upstream's changes from 2026-11-25 to 2026-12-15
+(75 commits).
+
+- Turn an environment entry off in Settings without removing it: it stays
+  in `env-disabled` and is left out of new panes until switched back on.
+- Drag a Changes row into a pane to type its path, as a Files row does.
+- `kero --help` lists the flags its commands already took: `--json` on
+  `new`, `split`, `wait`, `resume` and `hosts ls`, `-t/--timeout` on `new`
+  and `split`, and `-f/--focus` on `split`.
+- Pi has its own icon in the sidebar, and `kero history` reads Pi's
+  conversation titles.
+- Installing the command line tool from Settings shows its result in the
+  Settings window and refreshes the status when it finishes.
+- In a narrow sidebar, a session's branch gives way so its time and status
+  stay in the row.
+- While the quick terminal has focus, main-window actions are unavailable
+  in menus and shortcuts, and Close / Close Session hide it without
+  ending its shell.
+- Fixes: reverting a renamed file puts it back under its old name instead
+  of removing it; worktrees reached through a symlink keep the
+  repository's common directory; repository paths ending in a space work;
+  a split, restart or close racing another no longer leaves a pane
+  without a place or a shell running unseen; a pane that did not come
+  back is kept when the session's last live pane closes; conversations,
+  saved state and backups that could not be read are not overwritten; a
+  git command that outlives its deadline no longer holds its caller; a
+  zombie leader is not taken for the pane's foreground program; on
+  Windows the home folder is protected in any letter case.
+- Many failures that used to read as "kerod is not running", "no git
+  repository" or nothing at all now say what failed: a kerod that is
+  there but cannot be asked, an install whose kerod did not stop, a git
+  status or merge-base that could not be read, a configuration file that
+  cannot be read, and more.
+
 ## 2026.11.9
 
 - The Homebrew cask in `tiramission/homebrew-casks` now follows each
