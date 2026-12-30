@@ -37,6 +37,10 @@ This release brings in upstream's changes from 2026-11-25 to 2026-12-15
   there but cannot be asked, an install whose kerod did not stop, a git
   status or merge-base that could not be read, a configuration file that
   cannot be read, and more.
+- No macOS app and no macOS server checks in this release: GitHub's hosted
+  macOS runners could not be acquired. Linux and Windows builds, and the
+  server packages for macOS and the other platforms, are included. The
+  Homebrew cask stays at 2026.11.9 until a release with the macOS DMGs.
 
 ## 2026.11.9
 
